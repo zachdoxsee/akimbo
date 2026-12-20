@@ -113,7 +113,7 @@ func makeIcon(outPath: String, hex: String, letter: String) -> Bool {
     return true
 }
 
-/// The Akimbo app's own icon: two overlapping coloured circles on a rounded square.
+/// The Akimbo app's own icon: two thin white rings on matte black, a faint fill where they cross.
 func makeHubIcon(outPath: String) -> Bool {
     let side = 1024
     guard let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: side, pixelsHigh: side,
@@ -126,14 +126,27 @@ func makeHubIcon(outPath: String) -> Bool {
     // macOS icon grid: 824pt body centred in 1024.
     let body = NSRect(x: 100, y: 100, width: 824, height: 824)
     let shape = NSBezierPath(roundedRect: body, xRadius: 185, yRadius: 185)
-    NSGradient(starting: color(fromHex: "2B2B30"), ending: color(fromHex: "151518"))!.draw(in: shape, angle: -90)
-    let d: CGFloat = 400
-    let left = NSRect(x: body.midX - d + 70, y: body.midY - d / 2, width: d, height: d)
-    let right = NSRect(x: body.midX - 70, y: body.midY - d / 2, width: d, height: d)
-    color(fromHex: "D97757").withAlphaComponent(0.95).setFill()
-    NSBezierPath(ovalIn: left).fill()
-    color(fromHex: "3B82F6").withAlphaComponent(0.85).setFill()
+    // Matte black, the faintest lift at the top.
+    NSGradient(starting: color(fromHex: "141414"), ending: color(fromHex: "070707"))!.draw(in: shape, angle: -90)
+    NSColor.white.withAlphaComponent(0.10).setStroke()
+    let edge = NSBezierPath(roundedRect: body.insetBy(dx: 1.5, dy: 1.5), xRadius: 184, yRadius: 184)
+    edge.lineWidth = 3
+    edge.stroke()
+    let d: CGFloat = 380, shift: CGFloat = 105
+    let left = NSRect(x: body.midX - d / 2 - shift, y: body.midY - d / 2, width: d, height: d)
+    let right = NSRect(x: body.midX - d / 2 + shift, y: body.midY - d / 2, width: d, height: d)
+    // Where the rings cross: a faint white fill.
+    NSGraphicsContext.saveGraphicsState()
+    NSBezierPath(ovalIn: left).addClip()
+    NSColor.white.withAlphaComponent(0.12).setFill()
     NSBezierPath(ovalIn: right).fill()
+    NSGraphicsContext.restoreGraphicsState()
+    NSColor.white.setStroke()
+    for r in [left, right] {
+        let ring = NSBezierPath(ovalIn: r)
+        ring.lineWidth = 22
+        ring.stroke()
+    }
     NSGraphicsContext.restoreGraphicsState()
     guard let png = rep.representation(using: .png, properties: [:]) else { return false }
     return (try? png.write(to: URL(fileURLWithPath: outPath))) != nil

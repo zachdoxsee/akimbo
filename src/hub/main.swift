@@ -1,5 +1,5 @@
-// Akimbo: one window that shows your Claude accounts side by side, floating on
-// a wallpaper you pick. Each card is a live view of that account's real Claude
+// Akimbo: one window that shows your Claude accounts side by side on matte black,
+// with each one's usage and time left. Each card is a live view of that account's real Claude
 // window; click one to jump into it and work as normal. Click Akimbo in the
 // Dock to come back to the overview.
 //
@@ -38,7 +38,12 @@ func saveMainSettings(name: String, color: String) {
 struct Usage: Equatable {
     var fiveHour: Double?
     var week: Double?
+    var fiveResets: Date? = nil
+    var weekResets: Date? = nil
     var savedAt: Date
+    /// A window that has reset since the reading counts as empty.
+    var fiveNow: Double? { (fiveResets.map { $0 < Date() } ?? false) ? 0 : fiveHour }
+    var weekNow: Double? { (weekResets.map { $0 < Date() } ?? false) ? 0 : week }
 }
 
 struct Account: Identifiable, Equatable {
@@ -46,10 +51,14 @@ struct Account: Identifiable, Equatable {
     let name: String
     let colorHex: String
     let isMain: Bool
+    var dataDir: String = ""
     var pid: pid_t?
     var usage: Usage?
+    /// When the task the account is on should be done (from ETA), if one is running.
+    var etaEnd: Date?
     var running: Bool { pid != nil }
     var color: Color { hexColor(colorHex) }
+    var cliDir: String { canonical(akimboHome.appendingPathComponent(".cli/\(name)").path) }
 }
 
 func parseConf(_ text: String) -> [String: String] {
@@ -63,26 +72,86 @@ func parseConf(_ text: String) -> [String: String] {
 }
 
 func hexColor(_ hex: String) -> Color {
-    guard hex.count == 6, let v = UInt32(hex, radix: 16) else { return .accentColor }
+    guard hex.count == 6, let v = UInt32(hex, radix: 16) else { return .white }
     return Color(red: Double((v >> 16) & 0xff) / 255, green: Double((v >> 8) & 0xff) / 255,
                  blue: Double(v & 0xff) / 255)
 }
 
-func loadUsage(_ name: String) -> Usage? {
-    let url = akimboHome.appendingPathComponent(".cli/\(name)/akimbo-usage.json")
-    guard let data = try? Data(contentsOf: url),
-          let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-          let limits = json["rate_limits"] as? [String: Any] else { return nil }
-    func pct(_ key: String) -> Double? { (limits[key] as? [String: Any])?["used_percentage"] as? Double }
-    let saved = (json["saved_at"] as? Double).map { Date(timeIntervalSince1970: $0) } ?? .distantPast
-    return Usage(fiveHour: pct("five_hour"), week: pct("seven_day"), savedAt: saved)
+func canonical(_ path: String) -> String { URL(fileURLWithPath: path).resolvingSymlinksInPath().standardizedFileURL.path }
+
+func readJSON(_ url: URL) -> [String: Any]? {
+    guard let data = try? Data(contentsOf: url) else { return nil }
+    return try? JSONSerialization.jsonObject(with: data) as? [String: Any]
 }
 
-func usageText(_ u: Usage) -> String {
-    var parts: [String] = []
-    if let h = u.fiveHour { parts.append("5h \(Int(h.rounded()))%") }
-    if let w = u.week { parts.append("week \(Int(w.rounded()))%") }
-    return parts.joined(separator: " · ")
+/// A date given as epoch seconds or ISO 8601.
+func anyDate(_ v: Any?) -> Date? {
+    if let n = v as? Double { return Date(timeIntervalSince1970: n > 1e12 ? n / 1000 : n) }
+    guard let s = v as? String else { return nil }
+    let f = ISO8601DateFormatter()
+    f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+    return f.date(from: s) ?? ISO8601DateFormatter().date(from: s)
+}
+
+/// The usage file the statusline writes for an Akimbo terminal profile.
+func loadUsage(_ name: String) -> Usage? {
+    let url = akimboHome.appendingPathComponent(".cli/\(name)/akimbo-usage.json")
+    guard let json = readJSON(url), let limits = json["rate_limits"] as? [String: Any] else { return nil }
+    func pct(_ key: String) -> Double? { (limits[key] as? [String: Any])?["used_percentage"] as? Double }
+    func reset(_ key: String) -> Date? { anyDate((limits[key] as? [String: Any])?["resets_at"]) }
+    let saved = (json["saved_at"] as? Double).map { Date(timeIntervalSince1970: $0) } ?? .distantPast
+    return Usage(fiveHour: pct("five_hour"), week: pct("seven_day"),
+                 fiveResets: reset("five_hour"), weekResets: reset("seven_day"), savedAt: saved)
+}
+
+// MARK: - Live sessions (usage and time left)
+//
+// Each Claude Code session, desktop or terminal, writes .live/<pid>.json through the
+// Akimbo plugin (its usage limits) and, when ETA gives an estimate, .live/<pid>.eta.json.
+// The pid says which account it belongs to. Files of sessions that ended are removed.
+
+let liveDir = akimboHome.appendingPathComponent(".live")
+let mainDataDir = canonical(FileManager.default.homeDirectoryForCurrentUser
+    .appendingPathComponent("Library/Application Support/Claude").path)
+
+/// The account folder a desktop Claude Code process runs from: its path up to /claude-code-fixed/.
+func dataDirOf(pid: pid_t) -> String? {
+    guard let exe = processArguments(pid: pid)?.first, let r = exe.range(of: "/claude-code-fixed/") else { return nil }
+    return canonical(String(exe[..<r.lowerBound]))
+}
+
+struct Live { var usage: Usage?; var eta: Date?; var etaAt: Date = .distantPast }
+
+func loadLive(_ accounts: [Account]) -> [String: Live] {
+    var out: [String: Live] = [:]
+    let fm = FileManager.default
+    for file in (try? fm.contentsOfDirectory(atPath: liveDir.path)) ?? [] where file.hasSuffix(".json") {
+        let url = liveDir.appendingPathComponent(file)
+        guard let pid = pid_t(file.split(separator: ".").first ?? "") else { continue }
+        if kill(pid, 0) != 0 && errno == ESRCH { try? fm.removeItem(at: url); continue }   // session ended
+        guard let json = readJSON(url) else { continue }
+        let configDir = (json["configDir"] as? String).map(canonical)
+        let dir = configDir == nil ? dataDirOf(pid: pid) : nil
+        guard let account = accounts.first(where: { configDir != nil ? configDir == $0.cliDir : dir == $0.dataDir })
+        else { continue }
+        let at = anyDate(json["at"]) ?? .distantPast
+        var entry = out[account.name] ?? Live()
+        if file.hasSuffix(".eta.json") {
+            guard let minutes = (json["minutes"] as? NSNumber)?.doubleValue else { continue }
+            let end = at.addingTimeInterval(minutes * 60)
+            // Newest estimate wins; one more than 2 minutes past its end is stale.
+            if end > Date().addingTimeInterval(-120), at > entry.etaAt { entry.eta = end; entry.etaAt = at }
+        } else if let limits = json["rateLimits"] as? [[String: Any]], !limits.isEmpty,
+                  at > (entry.usage?.savedAt ?? .distantPast) {
+            func find(_ kind: String) -> [String: Any]? { limits.first { $0["kind"] as? String == kind } }
+            entry.usage = Usage(fiveHour: (find("five_hour")?["percentUsed"] as? NSNumber)?.doubleValue,
+                                week: (find("seven_day")?["percentUsed"] as? NSNumber)?.doubleValue,
+                                fiveResets: anyDate(find("five_hour")?["resetsAt"]),
+                                weekResets: anyDate(find("seven_day")?["resetsAt"]), savedAt: at)
+        }
+        out[account.name] = entry
+    }
+    return out
 }
 
 final class Store: ObservableObject {
@@ -98,8 +167,8 @@ final class Store: ObservableObject {
 
     func refresh() {
         let main = mainSettings()
-        var list = [Account(name: main.name, colorHex: main.color, isMain: true,
-                            pid: mainInstance()?.processIdentifier, usage: nil)]
+        var list = [Account(name: main.name, colorHex: main.color, isMain: true, dataDir: mainDataDir,
+                            pid: mainInstance()?.processIdentifier)]
         let metaDir = akimboHome.appendingPathComponent(".profiles")
         let files = (try? FileManager.default.contentsOfDirectory(atPath: metaDir.path)) ?? []
         for file in files.filter({ $0.hasSuffix(".conf") }).sorted() {
@@ -108,21 +177,37 @@ final class Store: ObservableObject {
             let conf = parseConf(text)
             let dataDir = conf["DATA_DIR"].map { $0.replacingOccurrences(of: "\\ ", with: " ") }
                 ?? akimboHome.appendingPathComponent(name).path
-            list.append(Account(name: name, colorHex: conf["COLOR"] ?? "", isMain: false,
-                                pid: runningInstance(dataDir: dataDir)?.processIdentifier,
-                                usage: loadUsage(name)))
+            list.append(Account(name: name, colorHex: conf["COLOR"] ?? "", isMain: false, dataDir: canonical(dataDir),
+                                pid: runningInstance(dataDir: dataDir)?.processIdentifier))
+        }
+        let live = loadLive(list)
+        for i in list.indices {
+            list[i].usage = live[list[i].name]?.usage ?? loadUsage(list[i].name)
+            list[i].etaEnd = live[list[i].name]?.eta
         }
         let saved = order
         list.sort { (saved.firstIndex(of: $0.name) ?? Int.max) < (saved.firstIndex(of: $1.name) ?? Int.max) }
         if list != accounts { accounts = list }
     }
 
-    /// Drag-to-rearrange: put `name` where `target` is.
-    func move(_ name: String, to target: String) {
-        guard name != target, let from = accounts.firstIndex(where: { $0.name == name }),
-              let to = accounts.firstIndex(where: { $0.name == target }) else { return }
-        withAnimation(.spring(duration: 0.3)) { accounts.move(fromOffsets: [from], toOffset: to > from ? to + 1 : to) }
+    /// Drag one window onto another: they trade places.
+    func swap(_ name: String, with target: String) {
+        guard name != target, let a = accounts.firstIndex(where: { $0.name == name }),
+              let b = accounts.firstIndex(where: { $0.name == target }) else { return }
+        accounts.swapAt(a, b)
         order = accounts.map(\.name)
+    }
+
+    /// "grid": 2 across (3 sit 2 on top, 1 below). "row": all side by side.
+    @Published var layout = UserDefaults.standard.string(forKey: "layout") ?? "grid" {
+        didSet { UserDefaults.standard.set(layout, forKey: "layout") }
+    }
+
+    /// Pass from one account: bring it forward with the ask ready to paste into its chat.
+    func pass(from a: Account, to target: String) {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString("pass this to \(target)", forType: .string)
+        open(a)
     }
 
     var onOpen: (() -> Void)?
@@ -197,6 +282,7 @@ final class Store: ObservableObject {
 /// One live view of one Claude window, drawn straight into a layer.
 final class LivePreview: NSObject, SCStreamOutput, SCStreamDelegate {
     let layer = CALayer()
+    let mirror = CALayer()   // the same frames, for the ⌥Tab switcher
     private var stream: SCStream?
     private var windowID: CGWindowID = 0
     private var fps = 0
@@ -205,8 +291,10 @@ final class LivePreview: NSObject, SCStreamOutput, SCStreamDelegate {
 
     override init() {
         super.init()
-        layer.contentsGravity = .resizeAspectFill
-        layer.backgroundColor = NSColor(white: 0.1, alpha: 1).cgColor
+        for l in [layer, mirror] {
+            l.contentsGravity = .resizeAspectFill
+            l.backgroundColor = NSColor(white: 0.055, alpha: 1).cgColor
+        }
     }
 
     func show(_ window: SCWindow, fps: Int) {
@@ -257,6 +345,7 @@ final class LivePreview: NSObject, SCStreamOutput, SCStreamDelegate {
             CATransaction.begin()
             CATransaction.setDisableActions(true)
             self.layer.contents = surface
+            self.mirror.contents = surface
             CATransaction.commit()
         }
     }
@@ -328,16 +417,18 @@ final class Capture: ObservableObject {
 
 /// Hosts a LivePreview's layer, with the card's rounded corners.
 final class PreviewNSView: NSView {
+    var mirror = false
     var preview: LivePreview? {
         didSet {
-            oldValue?.layer.removeFromSuperlayer()
-            if let preview { layer?.addSublayer(preview.layer); needsLayout = true }
+            (mirror ? oldValue?.mirror : oldValue?.layer)?.removeFromSuperlayer()
+            if let shown { layer?.addSublayer(shown); needsLayout = true }
         }
     }
+    var shown: CALayer? { mirror ? preview?.mirror : preview?.layer }
     override init(frame: NSRect) {
         super.init(frame: frame)
         wantsLayer = true
-        layer?.cornerRadius = 14
+        layer?.cornerRadius = 10
         layer?.cornerCurve = .continuous
         layer?.masksToBounds = true
     }
@@ -346,7 +437,7 @@ final class PreviewNSView: NSView {
         super.layout()
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        preview?.layer.frame = bounds
+        shown?.frame = bounds
         CATransaction.commit()
     }
     override func hitTest(_ point: NSPoint) -> NSView? { nil }   // let SwiftUI get the clicks
@@ -354,8 +445,10 @@ final class PreviewNSView: NSView {
 
 struct PreviewView: NSViewRepresentable {
     let preview: LivePreview
+    var mirror = false
     func makeNSView(context: Context) -> PreviewNSView {
         let v = PreviewNSView()
+        v.mirror = mirror
         v.preview = preview
         return v
     }
@@ -364,169 +457,50 @@ struct PreviewView: NSViewRepresentable {
     }
 }
 
-// MARK: - Wallpaper
+// MARK: - Look
 
-struct Preset {
-    let name: String
-    let colors: [Color]
+/// Frosted glass: the Mac's own blur of what's behind the window, tinted a bit darker.
+struct Glass: NSViewRepresentable {
+    var radius: CGFloat = 0
+    func makeNSView(context: Context) -> NSVisualEffectView {
+        let v = NSVisualEffectView()
+        v.material = .hudWindow
+        v.blendingMode = .behindWindow
+        v.state = .active
+        v.appearance = NSAppearance(named: .darkAqua)
+        if radius > 0 {
+            v.wantsLayer = true
+            v.layer?.cornerRadius = radius
+            v.layer?.cornerCurve = .continuous
+            v.layer?.masksToBounds = true
+        }
+        return v
+    }
+    func updateNSView(_ v: NSVisualEffectView, context: Context) {}
 }
 
-let presets: [Preset] = [
-    Preset(name: "Dusk", colors: [Color(red: 0.16, green: 0.10, blue: 0.30), Color(red: 0.55, green: 0.25, blue: 0.35), Color(red: 0.85, green: 0.47, blue: 0.34)]),
-    Preset(name: "Ocean", colors: [Color(red: 0.03, green: 0.09, blue: 0.22), Color(red: 0.05, green: 0.30, blue: 0.45), Color(red: 0.20, green: 0.62, blue: 0.68)]),
-    Preset(name: "Forest", colors: [Color(red: 0.04, green: 0.12, blue: 0.09), Color(red: 0.12, green: 0.33, blue: 0.24), Color(red: 0.55, green: 0.65, blue: 0.42)]),
-    Preset(name: "Graphite", colors: [Color(red: 0.07, green: 0.07, blue: 0.08), Color(red: 0.18, green: 0.18, blue: 0.20), Color(red: 0.32, green: 0.32, blue: 0.35)]),
-    Preset(name: "Blush", colors: [Color(red: 0.30, green: 0.14, blue: 0.28), Color(red: 0.72, green: 0.42, blue: 0.55), Color(red: 0.96, green: 0.74, blue: 0.66)]),
-]
-
-final class Theme: ObservableObject {
-    /// "black", "preset:<n>", "desktop", or "image:<path>"
-    @Published var wallpaper: String {
-        didSet { UserDefaults.standard.set(wallpaper, forKey: "wallpaper"); loadImage() }
-    }
-    @Published private(set) var image: NSImage?
-
-    init() {
-        // New look: everyone starts on black once; after that it's your pick.
-        if !UserDefaults.standard.bool(forKey: "blackDefaultApplied") {
-            UserDefaults.standard.set(true, forKey: "blackDefaultApplied")
-            UserDefaults.standard.set("black", forKey: "wallpaper")
-        }
-        wallpaper = UserDefaults.standard.string(forKey: "wallpaper") ?? "black"
-        loadImage()
-    }
-
-    private func loadImage() {
-        if wallpaper == "desktop", let screen = NSScreen.main,
-           let url = NSWorkspace.shared.desktopImageURL(for: screen) {
-            image = NSImage(contentsOf: url)
-        } else if wallpaper.hasPrefix("image:") {
-            image = NSImage(contentsOfFile: String(wallpaper.dropFirst(6)))
-        } else {
-            image = nil
-        }
-    }
-
-    var preset: Preset {
-        let n = Int(wallpaper.dropFirst(7)) ?? 0
-        return presets[wallpaper.hasPrefix("preset:") && n < presets.count ? n : 0]
-    }
-
-    var isBlack: Bool { wallpaper == "black" || (!wallpaper.hasPrefix("preset:") && image == nil) }
-
-    /// Pick a photo. Akimbo keeps its own copy, so moving or deleting the original doesn't matter.
-    func chooseImage() {
-        let panel = NSOpenPanel()
-        panel.allowedContentTypes = [.image]
-        panel.message = "Choose a photo for Akimbo's background"
-        panel.prompt = "Use Photo"
-        NSApp.activate()
-        guard panel.runModal() == .OK, let url = panel.url else { return }
-        let dir = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent("Library/Application Support/Akimbo")
-        let ext = url.pathExtension.isEmpty ? "jpg" : url.pathExtension.lowercased()
-        // A new name each time, so the image cache never shows the old photo.
-        let copy = dir.appendingPathComponent("wallpaper-\(Int(Date().timeIntervalSince1970)).\(ext)")
-        do {
-            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-            for old in (try? FileManager.default.contentsOfDirectory(atPath: dir.path)) ?? []
-                where old.hasPrefix("wallpaper-") { try? FileManager.default.removeItem(at: dir.appendingPathComponent(old)) }
-            try FileManager.default.copyItem(at: url, to: copy)
-            wallpaper = "image:\(copy.path)"
-        } catch {
-            wallpaper = "image:\(url.path)"
-        }
-    }
-}
-
-struct WallpaperView: View {
-    @ObservedObject var theme: Theme
+/// Glass plus the darker tint, filling its space.
+struct DarkGlass: View {
+    var radius: CGFloat = 0
     var body: some View {
         ZStack {
-            Color.black
-            if let image = theme.image {
-                Image(nsImage: image).resizable().scaledToFill()
-                    .overlay(Color.black.opacity(0.28))
-            } else if theme.isBlack {
-                // Jet black, a shade lifted at the top so it reads as deep rather than flat.
-                LinearGradient(colors: [Color(white: 0.085), Color(white: 0.035), .black],
-                               startPoint: .top, endPoint: .bottom)
-                RadialGradient(colors: [.white.opacity(0.045), .clear],
-                               center: UnitPoint(x: 0.5, y: -0.1), startRadius: 0, endRadius: 800)
-            } else {
-                LinearGradient(colors: theme.preset.colors, startPoint: .topLeading, endPoint: .bottomTrailing)
-            }
-            // Soft vignette on every background: draws the eye to the cards.
-            RadialGradient(colors: [.clear, .black.opacity(0.45)],
-                           center: .center, startRadius: 300, endRadius: 1100)
+            Glass(radius: radius)
+            RoundedRectangle(cornerRadius: radius, style: .continuous).fill(Color(white: 0.04).opacity(0.62))
         }
-        .ignoresSafeArea()
-        .allowsHitTesting(false)
     }
 }
 
-struct ThemePicker: View {
-    @ObservedObject var theme: Theme
+/// A small key label, like Raycast's.
+struct KeyCap: View {
+    let text: String
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            Text("Background").font(.system(size: 13, weight: .semibold))
-            HStack(spacing: 10) {
-                swatch(selected: theme.isBlack, help: "Black") {
-                    LinearGradient(colors: [Color(white: 0.14), .black], startPoint: .top, endPoint: .bottom)
-                } action: { theme.wallpaper = "black" }
-                ForEach(presets.indices, id: \.self) { i in
-                    swatch(selected: theme.wallpaper == "preset:\(i)", help: presets[i].name) {
-                        LinearGradient(colors: presets[i].colors, startPoint: .topLeading, endPoint: .bottomTrailing)
-                    } action: { theme.wallpaper = "preset:\(i)" }
-                }
-                swatch(selected: theme.wallpaper == "desktop", help: "Same as your desktop") {
-                    Image(systemName: "desktopcomputer").foregroundStyle(.secondary)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity).background(.quaternary)
-                } action: { theme.wallpaper = "desktop" }
-            }
-            Button { theme.chooseImage() } label: {
-                HStack(spacing: 10) {
-                    Group {
-                        if theme.wallpaper.hasPrefix("image:"), let image = theme.image {
-                            Image(nsImage: image).resizable().scaledToFill()
-                        } else {
-                            Image(systemName: "photo.badge.plus").font(.system(size: 15))
-                                .frame(maxWidth: .infinity, maxHeight: .infinity).background(.white.opacity(0.06))
-                        }
-                    }
-                    .frame(width: 40, height: 40)
-                    .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
-                    .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous)
-                        .strokeBorder(theme.wallpaper.hasPrefix("image:") ? Color.accentColor : .white.opacity(0.15),
-                                      lineWidth: theme.wallpaper.hasPrefix("image:") ? 2 : 1))
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(theme.wallpaper.hasPrefix("image:") ? "Change photo…" : "Upload a photo…")
-                            .font(.system(size: 12, weight: .medium))
-                        Text("Any image from your Mac").font(.system(size: 11)).foregroundStyle(.secondary)
-                    }
-                    Spacer()
-                }
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-        }
-        .padding(16)
-        .frame(width: 330)
-    }
-
-    func swatch<V: View>(selected: Bool, help: String, @ViewBuilder content: () -> V,
-                         action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            content()
-                .frame(width: 40, height: 40)
-                .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
-                .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous)
-                    .strokeBorder(selected ? Color.accentColor : .white.opacity(0.15), lineWidth: selected ? 2 : 1))
-        }
-        .buttonStyle(.plain)
-        .help(help)
+        Text(text).monospacedDigit()
+            .padding(.horizontal, 5).padding(.vertical, 1)
+            .background(RoundedRectangle(cornerRadius: 4, style: .continuous).fill(.white.opacity(0.08)))
     }
 }
+
+let metaFont = Font.system(size: 11)
 
 // MARK: - Overview
 
@@ -562,91 +536,169 @@ func alert(_ title: String, _ message: String) {
     a.runModal()
 }
 
+/// Drag state for rearranging: the card that's moving, how far, and where every card sits.
+final class Drag: ObservableObject {
+    @Published var name: String?
+    @Published var offset: CGSize = .zero
+    @Published var over: String?
+    var frames: [String: CGRect] = [:]
+
+    func target(at point: CGPoint) -> String? {
+        frames.first { $0.key != name && $0.value.contains(point) }?.key
+    }
+}
+
+struct FramesKey: PreferenceKey {
+    static var defaultValue: [String: CGRect] = [:]
+    static func reduce(value: inout [String: CGRect], nextValue: () -> [String: CGRect]) {
+        value.merge(nextValue()) { $1 }
+    }
+}
+
+/// Small white usage bar: a 1.5 px line, filled white to the percent used.
+struct Bar: View {
+    let label: String
+    let percent: Double
+    var body: some View {
+        HStack(spacing: 4) {
+            Text(label)
+            ZStack(alignment: .leading) {
+                Capsule().fill(.white.opacity(0.12))
+                Capsule().fill(.white.opacity(percent >= 90 ? 0.95 : 0.7))
+                    .frame(width: 28 * min(max(percent, 0), 100) / 100)
+            }
+            .frame(width: 28, height: 3)
+        }
+        .help("\(label == "5h" ? "5-hour" : "Weekly") limit: \(Int(percent.rounded()))% used")
+    }
+}
+
+func timeLeft(_ end: Date) -> String {
+    let m = Int((end.timeIntervalSinceNow / 60).rounded(.up))
+    if m <= 0 { return "finishing" }
+    if m < 60 { return "\(m)m left" }
+    let h = m / 60, r = m % 60
+    return r == 0 ? "\(h)h left" : "\(h)h \(r)m left"
+}
+
 struct Card: View {
     @ObservedObject var store: Store
     @ObservedObject var capture: Capture
+    @ObservedObject var drag: Drag
     let account: Account
     let maxSize: CGSize
     @State private var hover = false
+    @State private var passHover = false
 
     var aspect: CGFloat { account.pid.flatMap { capture.aspects[$0] } ?? 1.6 }
-    /// The biggest card with the window's shape that fits the space.
+    /// The biggest window with the real window's shape that fits the space.
     var fitted: CGSize {
         let w = max(1, min(maxSize.width, maxSize.height * aspect))
         return CGSize(width: w.rounded(), height: (w / aspect).rounded())
     }
     var isLive: Bool { account.pid.map { capture.live.contains($0) } ?? false }
+    var moving: Bool { drag.name == account.name }
+    var lit: Bool { hover || moving || drag.over == account.name }
+    let shape = RoundedRectangle(cornerRadius: 10, style: .continuous)
 
     var body: some View {
-        VStack(spacing: 14) {
-            ZStack {
-                if let pid = account.pid, isLive {
-                    PreviewView(preview: capture.preview(pid))
-                } else {
-                    placeholder
+        VStack(alignment: .leading, spacing: 7) {
+            ZStack(alignment: .topTrailing) {
+                Group {
+                    if let pid = account.pid, isLive {
+                        PreviewView(preview: capture.preview(pid))
+                    } else {
+                        placeholder
+                    }
                 }
+                .frame(width: fitted.width, height: fitted.height)
             }
-            .frame(width: fitted.width, height: fitted.height)
-            .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
-            // Hairline edge, a touch brighter along the top like light catching glass.
-            .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .strokeBorder(LinearGradient(colors: [.white.opacity(hover ? 0.32 : 0.16), .white.opacity(hover ? 0.12 : 0.05)],
-                                             startPoint: .top, endPoint: .bottom), lineWidth: 1))
-            // Shadow and the account-colour glow sit on a plain shape behind the live view,
-            // so they're drawn once, not on every frame.
-            .background(RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .fill(.black)
-                .shadow(color: .white.opacity(hover ? 0.13 : 0.07), radius: hover ? 70 : 55)
-                .shadow(color: .black.opacity(0.7), radius: 30, y: 18))
-            .scaleEffect(hover ? 1.01 : 1)
-            .animation(.easeOut(duration: 0.22), value: hover)
-            .contentShape(RoundedRectangle(cornerRadius: 16))
+            .clipShape(shape)
+            .overlay(shape.strokeBorder(.white.opacity(lit ? 0.32 : 0.09), lineWidth: 1))
+            .background(shape.fill(.white.opacity(0.03)))
+            .animation(.easeOut(duration: 0.25), value: lit)
+            .contentShape(shape)
             .onHover { hover = $0 }
             .onTapGesture { store.open(account) }
             .help(account.running ? "Work in \(account.name)" : "Open \(account.name)")
-
-            HStack(spacing: 8) {
-                Circle().fill(account.color).frame(width: 6, height: 6)
-                    .shadow(color: .white.opacity(account.running ? 0.5 : 0), radius: 4)
-                    .opacity(account.running ? 1 : 0.45)
-                Text(account.name).font(.system(size: 13, weight: .medium)).tracking(0.2)
-                    .foregroundStyle(.white.opacity(0.92))
-                if let status {
-                    Text(status).font(.system(size: 12)).foregroundStyle(.white.opacity(0.45))
+            .gesture(DragGesture(minimumDistance: 6, coordinateSpace: .named("hub"))
+                .onChanged { v in
+                    drag.name = account.name
+                    drag.offset = v.translation
+                    let over = drag.target(at: v.location)
+                    if over != drag.over { drag.over = over }
                 }
-            }
-            .shadow(color: .black.opacity(0.5), radius: 6)
+                .onEnded { v in
+                    let target = drag.target(at: v.location)
+                    withAnimation(.spring(duration: 0.35, bounce: 0)) {
+                        if let target { store.swap(account.name, with: target) }
+                        drag.name = nil
+                        drag.over = nil
+                        drag.offset = .zero
+                    }
+                })
+            .background(GeometryReader { g in
+                Color.clear.preference(key: FramesKey.self, value: [account.name: g.frame(in: .named("hub"))])
+            })
+
+            meta.frame(width: fitted.width, alignment: .leading)
         }
-        .onDrag { NSItemProvider(object: account.name as NSString) }
-        .onDrop(of: [.text], isTargeted: nil) { items in
-            items.first?.loadObject(ofClass: NSString.self) { obj, _ in
-                guard let name = obj as? String else { return }
-                DispatchQueue.main.async { store.move(name, to: account.name) }
-            }
-            return true
-        }
+        .offset(moving ? drag.offset : .zero)
+        .zIndex(moving ? 1 : 0)
         .contextMenu { menu }
     }
 
-    var status: String? {
-        if !account.running { return "Not open" }
-        return account.usage.map(usageText)
+    /// One tiny line: name in the account's colour, time left, usage, Pass.
+    var meta: some View {
+        HStack(spacing: 11) {
+            Circle().fill(account.color.opacity(account.running ? 0.9 : 0.4)).frame(width: 6, height: 6)
+                .padding(.trailing, -4)
+            Text(account.name).foregroundStyle(.white.opacity(account.running ? 0.92 : 0.5))
+                .fontWeight(.medium).lineLimit(1)
+            if !account.running {
+                Text("not open")
+            } else {
+                if let end = account.etaEnd {
+                    TimelineView(.periodic(from: .now, by: 20)) { _ in Text(timeLeft(end)).monospacedDigit() }
+                }
+                if let u = account.usage {
+                    if let h = u.fiveNow { Bar(label: "5h", percent: h) }
+                    if let w = u.weekNow { Bar(label: "wk", percent: w) }
+                }
+            }
+            Spacer(minLength: 6)
+            if account.running && store.accounts.count > 1 { passMenu }
+        }
+        .font(metaFont)
+        .foregroundStyle(.white.opacity(0.5))
+        .padding(.horizontal, 2)
+    }
+
+    var passMenu: some View {
+        Menu {
+            Section("Pass from \(account.name) to") {
+                ForEach(store.accounts.filter { $0.name != account.name }) { other in
+                    Button("Your \(other.name)") { store.pass(from: account, to: other.name) }
+                }
+            }
+        } label: {
+            Text("Pass →").font(metaFont)
+        }
+        .menuStyle(.button)
+        .buttonStyle(.plain)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .foregroundStyle(.white.opacity(passHover ? 0.92 : 0.5))
+        .onHover { passHover = $0 }
+        .animation(.easeOut(duration: 0.15), value: passHover)
+        .help("Pass work from \(account.name) to another account")
     }
 
     var placeholder: some View {
         ZStack {
-            LinearGradient(colors: [Color(white: 0.09), Color(white: 0.04)], startPoint: .top, endPoint: .bottom)
-            VStack(spacing: 10) {
-                Circle().fill(account.color).frame(width: 34, height: 34)
-                    .overlay(Text(String(account.name.prefix(1))).font(.system(size: 16, weight: .bold)).foregroundStyle(.white))
-                if !account.running {
-                    Text("Click to open").font(.system(size: 12)).foregroundStyle(.secondary)
-                } else if !capture.allowed {
-                    Text("Open · click to work in it").font(.system(size: 12)).foregroundStyle(.secondary)
-                } else {
-                    Text("Open").font(.system(size: 12)).foregroundStyle(.secondary)
-                }
-            }
+            Color.white.opacity(0.03)
+            Text(!account.running ? "Click to open" : capture.allowed ? "Open" : "Open · click to work in it")
+                .font(metaFont).foregroundStyle(.white.opacity(0.35))
         }
     }
 
@@ -669,18 +721,29 @@ struct Card: View {
     }
 }
 
-struct CircleButton: View {
+/// The Akimbo mark: two thin white rings.
+struct Mark: View {
+    var size: CGFloat = 18
+    var body: some View {
+        ZStack {
+            Circle().strokeBorder(.white, lineWidth: 1.1).frame(width: size * 0.6, height: size * 0.6).offset(x: -size * 0.165)
+            Circle().strokeBorder(.white, lineWidth: 1.1).frame(width: size * 0.6, height: size * 0.6).offset(x: size * 0.165)
+        }
+        .frame(width: size, height: size * 0.6)
+    }
+}
+
+struct IconButton: View {
     let symbol: String
     let help: String
     let action: () -> Void
     @State private var hover = false
     var body: some View {
         Button(action: action) {
-            Image(systemName: symbol).font(.system(size: 12, weight: .medium))
-                .foregroundStyle(.white.opacity(hover ? 0.95 : 0.7))
-                .frame(width: 30, height: 30)
-                .background(Circle().fill(.white.opacity(hover ? 0.12 : 0.06)))
-                .overlay(Circle().strokeBorder(.white.opacity(hover ? 0.22 : 0.1), lineWidth: 1))
+            Image(systemName: symbol).font(.system(size: 10, weight: .regular))
+                .foregroundStyle(.white.opacity(hover ? 0.9 : 0.4))
+                .frame(width: 22, height: 22)
+                .contentShape(Rectangle())
                 .animation(.easeOut(duration: 0.15), value: hover)
                 .onHover { hover = $0 }
         }
@@ -691,57 +754,218 @@ struct CircleButton: View {
 
 struct HubView: View {
     @ObservedObject var store: Store
-    @ObservedObject var theme: Theme
     @ObservedObject var capture: Capture
-    @State private var showTheme = false
+    @StateObject private var drag = Drag()
+
+    /// Rows of accounts: 2 across in the grid (3 sit 2 on top, 1 below), or all in one row.
+    var rows: [[Account]] {
+        let all = store.accounts
+        let cols = store.layout == "row" || all.count <= 2 ? max(all.count, 1) : 2
+        return stride(from: 0, to: all.count, by: cols).map { Array(all[$0..<min($0 + cols, all.count)]) }
+    }
+
+    static let gap: CGFloat = 22, side: CGFloat = 28, top: CGFloat = 46, bottom: CGFloat = 24, meta: CGFloat = 22
+
+    /// The space each window gets: big, with room under it for its one line.
+    func cellSize(_ space: CGSize, rows: [[Account]]) -> CGSize {
+        let cols = CGFloat(rows.map(\.count).max() ?? 1)
+        let n = CGFloat(max(rows.count, 1))
+        let width = (space.width - Self.side * 2 - Self.gap * (cols - 1)) / cols
+        let height = (space.height - Self.top - Self.bottom - Self.meta * n - Self.gap * (n - 1)) / n
+        return CGSize(width: width, height: height)
+    }
 
     var body: some View {
-        ZStack {
-            WallpaperView(theme: theme)
+        ZStack(alignment: .top) {
+            DarkGlass().ignoresSafeArea()
             GeometryReader { geo in
-                let n = CGFloat(max(store.accounts.count, 1))
-                let spacing: CGFloat = 36
-                let size = CGSize(width: (geo.size.width - 96 - spacing * (n - 1)) / n,
-                                  height: geo.size.height - 56 - 56 - 30)
-                HStack(spacing: spacing) {
-                    ForEach(store.accounts) { a in
-                        Card(store: store, capture: capture, account: a, maxSize: size)
+                let rows = self.rows
+                let size = cellSize(geo.size, rows: rows)
+                VStack(spacing: Self.gap) {
+                    ForEach(rows.indices, id: \.self) { r in
+                        HStack(alignment: .top, spacing: Self.gap) {
+                            ForEach(rows[r]) { a in
+                                Card(store: store, capture: capture, drag: drag, account: a, maxSize: size)
+                            }
+                        }
                     }
                 }
-                .frame(width: geo.size.width, height: geo.size.height)
+                .frame(width: geo.size.width, height: geo.size.height - Self.top - Self.bottom)
+                .offset(y: Self.top)
             }
-            .padding(.top, 20)
+            .coordinateSpace(name: "hub")
+            .onPreferenceChange(FramesKey.self) { drag.frames = $0 }
 
-            VStack {
-                HStack(spacing: 8) {
-                    Spacer()
-                    if store.busy { ProgressView().controlSize(.small).padding(.trailing, 4) }
-                    CircleButton(symbol: "plus", help: "Add an account") {
-                        if let name = ask(title: "Add an account",
-                                          message: "Name it something like Work. It gets its own Dock icon and its own sign-in.",
-                                          button: "Add") { store.add(name) }
-                    }
-                    CircleButton(symbol: "photo", help: "Background") { showTheme.toggle() }
-                        .popover(isPresented: $showTheme, arrowEdge: .bottom) { ThemePicker(theme: theme) }
-                }
-                .padding(.top, 10).padding(.trailing, 14)
+            // Title bar: the mark and wordmark beside the window buttons, a few quiet controls at the right.
+            HStack(spacing: 8) {
+                Mark()
+                Text("akimbo").font(.system(size: 12.5, weight: .medium)).tracking(0.3).foregroundStyle(.white)
                 Spacer()
-                if !capture.allowed && store.accounts.contains(where: \.running) {
-                    Button {
-                        CGRequestScreenCaptureAccess()
-                    } label: {
-                        Label("Show live views (needs Screen Recording)", systemImage: "eye")
-                            .font(.system(size: 12, weight: .medium)).foregroundStyle(.white.opacity(0.8))
-                            .padding(.horizontal, 14).padding(.vertical, 8)
-                            .background(Capsule().fill(.white.opacity(0.06)))
-                            .overlay(Capsule().strokeBorder(.white.opacity(0.1), lineWidth: 1))
+                if store.busy { ProgressView().controlSize(.mini) }
+                if store.accounts.count > 2 {
+                    IconButton(symbol: store.layout == "row" ? "square.grid.2x2" : "rectangle.split.3x1",
+                               help: store.layout == "row" ? "Two across" : "All in one row") {
+                        withAnimation(.spring(duration: 0.35, bounce: 0)) { store.layout = store.layout == "row" ? "grid" : "row" }
+                    }
+                }
+                IconButton(symbol: "plus", help: "Add an account") {
+                    if let name = ask(title: "Add an account",
+                                      message: "Name it something like Work. It gets its own Dock icon and its own sign-in.",
+                                      button: "Add") { store.add(name) }
+                }
+            }
+            .padding(.leading, 82).padding(.trailing, 12).frame(height: 30)
+
+            if !capture.allowed && store.accounts.contains(where: \.running) {
+                VStack {
+                    Spacer()
+                    Button { CGRequestScreenCaptureAccess() } label: {
+                        Text("Show live windows · needs Screen Recording")
+                            .font(.system(size: 10.5)).foregroundStyle(.white.opacity(0.6))
+                            .padding(.horizontal, 12).padding(.vertical, 6)
+                            .overlay(Capsule().strokeBorder(.white.opacity(0.16), lineWidth: 1))
                     }
                     .buttonStyle(.plain)
-                    .padding(.bottom, 18)
+                    .padding(.bottom, 6)
                 }
             }
         }
-        .frame(minWidth: 720, minHeight: 440)
+        .frame(minWidth: 640, minHeight: 420)
+    }
+}
+
+// MARK: - Switcher (hold ⌥Tab)
+
+/// What the switcher shows: every account, in the overview's order and layout, and which one is picked.
+final class Switcher: ObservableObject {
+    @Published var accounts: [Account] = []
+    @Published var selected = 0
+    @Published var cell = CGSize(width: 320, height: 200)
+    @Published var cols = 2
+    var mouseAtOpen = NSPoint.zero
+    var rows: [[Int]] {
+        stride(from: 0, to: accounts.count, by: max(cols, 1)).map { Array($0..<min($0 + max(cols, 1), accounts.count)) }
+    }
+    static let pad: CGFloat = 22, gap: CGFloat = 20, meta: CGFloat = 22
+
+    /// Window space per account and the panel size, so it fits the screen.
+    func fit(on screen: CGRect) -> CGSize {
+        let c = CGFloat(max(cols, 1)), n = CGFloat(max(rows.count, 1))
+        var w = min(400, (screen.width * 0.8 - Self.pad * 2 - Self.gap * (c - 1)) / c)
+        var h = w / 1.6
+        let tallest = screen.height * 0.8
+        if n * (h + Self.meta) + Self.gap * (n - 1) + Self.pad * 2 > tallest {
+            h = (tallest - Self.pad * 2 - Self.gap * (n - 1)) / n - Self.meta
+            w = h * 1.6
+        }
+        cell = CGSize(width: w.rounded(), height: h.rounded())
+        return CGSize(width: c * cell.width + Self.gap * (c - 1) + Self.pad * 2,
+                      height: n * (cell.height + Self.meta) + Self.gap * (n - 1) + Self.pad * 2)
+    }
+}
+
+/// Borderless panels can't take keys unless they say so.
+final class SwitcherPanel: NSPanel {
+    override var canBecomeKey: Bool { true }
+}
+
+struct SwitcherView: View {
+    @ObservedObject var sw: Switcher
+    @ObservedObject var capture: Capture
+    let pick: (Int) -> Void
+    let shape = RoundedRectangle(cornerRadius: 20, style: .continuous)
+
+    var body: some View {
+        VStack(spacing: Switcher.gap) {
+            ForEach(sw.rows.indices, id: \.self) { r in
+                HStack(alignment: .top, spacing: Switcher.gap) {
+                    ForEach(sw.rows[r], id: \.self) { i in
+                        if i < sw.accounts.count { SwitchCard(sw: sw, capture: capture, index: i, pick: pick) }
+                    }
+                }
+            }
+        }
+        .padding(Switcher.pad)
+        .background(DarkGlass(radius: 20))
+        .overlay(shape.strokeBorder(.white.opacity(0.13), lineWidth: 0.5))
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+}
+
+struct SwitchCard: View {
+    @ObservedObject var sw: Switcher
+    @ObservedObject var capture: Capture
+    let index: Int
+    let pick: (Int) -> Void
+    let shape = RoundedRectangle(cornerRadius: 10, style: .continuous)
+
+    var account: Account { sw.accounts[index] }
+    var lit: Bool { sw.selected == index }
+    var fitted: CGSize {
+        let aspect = account.pid.flatMap { capture.aspects[$0] } ?? 1.6
+        let w = max(1, min(sw.cell.width, sw.cell.height * aspect)).rounded()
+        return CGSize(width: w, height: (w / aspect).rounded())
+    }
+
+    var body: some View {
+        VStack(spacing: 7) {
+            ZStack(alignment: .topTrailing) {
+                Group {
+                    if let pid = account.pid, capture.live.contains(pid) {
+                        PreviewView(preview: capture.preview(pid), mirror: true)
+                    } else {
+                        ZStack {
+                            Color.white.opacity(0.03)
+                            if !account.running {
+                                Text("Open").font(metaFont).foregroundStyle(.white.opacity(0.35))
+                            }
+                        }
+                    }
+                }
+                .frame(width: fitted.width, height: fitted.height)
+            }
+            .clipShape(shape)
+            .overlay(shape.strokeBorder(.white.opacity(0.08), lineWidth: 0.5))
+            .opacity(account.running ? 1 : 0.5)
+            .frame(width: sw.cell.width, height: sw.cell.height)
+
+            HStack(spacing: 10) {
+                Circle().fill(account.color.opacity(account.running ? 0.9 : 0.4)).frame(width: 6, height: 6)
+                    .padding(.trailing, -3)
+                Text(account.name).foregroundStyle(.white.opacity(lit ? 0.95 : account.running ? 0.8 : 0.5))
+                    .fontWeight(.medium).lineLimit(1)
+                if !account.running {
+                    Text("not open")
+                } else {
+                    if let end = account.etaEnd { Text(timeLeft(end)).monospacedDigit() }
+                    if let u = account.usage {
+                        if let h = u.fiveNow { Bar(label: "5h", percent: h) }
+                        if let w = u.weekNow { Bar(label: "wk", percent: w) }
+                    }
+                }
+                Spacer(minLength: 6)
+                if index < 9 { KeyCap(text: "\(index + 1)") }
+            }
+            .font(metaFont)
+            .foregroundStyle(.white.opacity(lit ? 0.6 : 0.45))
+            .frame(width: fitted.width, height: 15)
+        }
+        .frame(width: sw.cell.width)
+        // The pick: a soft filled highlight around the whole tile, no glow.
+        .background(RoundedRectangle(cornerRadius: 14, style: .continuous)
+            .fill(.white.opacity(lit ? 0.09 : 0))
+            .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .strokeBorder(.white.opacity(lit ? 0.16 : 0), lineWidth: 0.5))
+            .padding(-7))
+        .contentShape(Rectangle())
+        .animation(.easeOut(duration: 0.12), value: lit)
+        // Hover picks, but only once the mouse moves, so the panel opening under it changes nothing.
+        .onContinuousHover { phase in
+            guard case .active = phase, sw.selected != index else { return }
+            let m = NSEvent.mouseLocation
+            if abs(m.x - sw.mouseAtOpen.x) + abs(m.y - sw.mouseAtOpen.y) > 3 { sw.selected = index }
+        }
+        .onTapGesture { pick(index) }
     }
 }
 
@@ -753,8 +977,9 @@ final class OverviewWindow: NSWindow {
 }
 
 // Hotkeys (Carbon: no permissions, nothing runs until the keys are pressed):
-//   ⌥Tab  flip between your Claude accounts
-//   ⌥Esc  show or hide the Akimbo overview
+//   ⌥Tab  tap: flip between your Claude accounts. Hold ⌥: the switcher, like Cmd-Tab
+//   ⌥⇧Tab the same, moving backwards
+//   ⌥Esc  show or hide the Akimbo overview (closes the switcher if it's up)
 func installHotKeys() {
     var spec = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
     InstallEventHandler(GetApplicationEventTarget(), { _, event, _ in
@@ -762,14 +987,18 @@ func installHotKeys() {
         GetEventParameter(event, EventParamName(kEventParamDirectObject), EventParamType(typeEventHotKeyID),
                           nil, MemoryLayout<EventHotKeyID>.size, nil, &id)
         DispatchQueue.main.async {
-            log("hotkey \(id.id == 2 ? "⌥Esc" : "⌥Tab")")
-            id.id == 2 ? delegate.toggleOverview() : delegate.flip()
+            switch id.id {
+            case 2: delegate.hold == .idle ? delegate.toggleOverview() : delegate.cancelHold()
+            case 3: delegate.optionTab(back: true)
+            default: delegate.optionTab(back: false)
+            }
         }
         return noErr
     }, 1, &spec, nil, nil)
-    for (key, n) in [(kVK_Tab, UInt32(1)), (kVK_Escape, UInt32(2))] {
+    for (key, mods, n) in [(kVK_Tab, optionKey, UInt32(1)), (kVK_Escape, optionKey, UInt32(2)),
+                           (kVK_Tab, optionKey | shiftKey, UInt32(3))] {
         var ref: EventHotKeyRef?
-        let status = RegisterEventHotKey(UInt32(key), UInt32(optionKey), EventHotKeyID(signature: 0x414B4D42, id: n),
+        let status = RegisterEventHotKey(UInt32(key), UInt32(mods), EventHotKeyID(signature: 0x414B4D42, id: n),
                                          GetApplicationEventTarget(), 0, &ref)
         if status != noErr { log("couldn't register hotkey \(n): \(status) (another app may own it)") }
     }
@@ -777,7 +1006,6 @@ func installHotKeys() {
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
     let store = Store()
-    let theme = Theme()
     let capture = Capture()
     var window: NSWindow!
     var timer: Timer?
@@ -791,9 +1019,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         window.titlebarAppearsTransparent = true
         window.titleVisibility = .hidden
         window.isReleasedWhenClosed = false
-        window.backgroundColor = .black
+        window.isOpaque = false
+        window.backgroundColor = .clear
         window.appearance = NSAppearance(named: .darkAqua)   // dark popovers and alerts to match
-        window.contentView = NSHostingView(rootView: HubView(store: store, theme: theme, capture: capture))
+        window.contentView = NSHostingView(rootView: HubView(store: store, capture: capture))
         if !window.setFrameUsingName("AkimboOverview") { window.center() }
         window.setFrameAutosaveName("AkimboOverview")
         window.makeKeyAndOrderFront(nil)
@@ -823,22 +1052,167 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self?.recent.insert(app.processIdentifier, at: 0)
             self?.showWindowIfNone(app)
         }
+        setUpSwitcher()
         installHotKeys()
     }
 
     var recent: [pid_t] = []
 
-    /// ⌥Tab: in a Claude, go to the other account; anywhere else, back to the Claude you used last.
-    func flip() {
-        store.refresh()
+    /// The Claude ⌥Tab goes to: from a Claude, the account you used before it; anywhere else, the last one.
+    func flipTarget(front: pid_t?) -> pid_t? {
         let pids = store.accounts.compactMap(\.pid)
-        guard !pids.isEmpty else { showOverview(); return }
         let ordered = recent.filter(pids.contains) + pids.filter { !recent.contains($0) }
-        let front = NSWorkspace.shared.frontmostApplication?.processIdentifier
-        let target = pids.contains(front ?? -1) ? ordered.first { $0 != front } : ordered.first
-        guard let target, let app = NSRunningApplication(processIdentifier: target) else { return }
+        return pids.contains(front ?? -1) ? ordered.first { $0 != front } : ordered.first
+    }
+
+    /// A quick ⌥Tab. Returns false when there's nowhere to go.
+    @discardableResult
+    func flip(from front: pid_t? = NSWorkspace.shared.frontmostApplication?.processIdentifier) -> Bool {
+        store.refresh()
+        guard store.accounts.contains(where: \.running) else { showOverview(); return true }
+        guard let target = flipTarget(front: front), let app = NSRunningApplication(processIdentifier: target)
+        else { return false }
         window.orderOut(nil)
         bringForward(app)
+        return true
+    }
+
+    // MARK: Switcher
+
+    enum Hold { case idle, pending, open }
+    var hold = Hold.idle
+    var holdStart = Date()
+    var holdTimer: Timer?
+    var holdFrom: NSRunningApplication?
+    let switcher = Switcher()
+    var panel: SwitcherPanel!
+
+    func setUpSwitcher() {
+        panel = SwitcherPanel(contentRect: NSRect(x: 0, y: 0, width: 10, height: 10), styleMask: [.borderless],
+                              backing: .buffered, defer: false)
+        panel.level = .popUpMenu
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient, .ignoresCycle]
+        panel.isOpaque = false
+        panel.backgroundColor = .clear
+        panel.hasShadow = true
+        panel.isReleasedWhenClosed = false
+        panel.appearance = NSAppearance(named: .darkAqua)
+        panel.contentView = NSHostingView(rootView: SwitcherView(sw: switcher, capture: capture) { [weak self] i in
+            self?.commit(i)
+        })
+        // Clicking into another app closes it, staying where you clicked.
+        NotificationCenter.default.addObserver(forName: NSWindow.didResignKeyNotification, object: panel,
+                                               queue: .main) { [weak self] _ in
+            if self?.hold == .open { self?.endHold() }
+        }
+        // Keys while it's up: arrows move, Return or a number picks, Esc cancels.
+        NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] e in
+            guard let self, self.hold == .open else { return e }
+            let digits: [UInt16: Int] = [18: 0, 19: 1, 20: 2, 21: 3, 23: 4, 22: 5, 26: 6, 28: 7, 25: 8]
+            switch e.keyCode {
+            case 53: self.cancelHold()
+            case 36, 76: self.commit(self.switcher.selected)
+            case 123, 126: self.step(-1)
+            case 124, 125: self.step(1)
+            default:
+                if let i = digits[e.keyCode], i < self.switcher.accounts.count { self.commit(i) }
+            }
+            return nil
+        }
+    }
+
+    var optionHeld: Bool { NSEvent.modifierFlags.contains(.option) }
+
+    /// ⌥Tab pressed. A quick tap flips like before; holding ⌥ brings up the switcher.
+    func optionTab(back: Bool) {
+        switch hold {
+        case .open:
+            step(back ? -1 : 1)
+        case .pending:   // a second Tab before the panel showed: show it now and move on
+            openSwitcher()
+            step(back ? -1 : 1)
+        case .idle:
+            store.refresh()
+            guard optionHeld, store.accounts.count > 1, store.accounts.contains(where: \.running) else {
+                log("hotkey ⌥Tab")
+                flip()
+                return
+            }
+            let front = NSWorkspace.shared.frontmostApplication
+            holdFrom = front == NSRunningApplication.current ? nil : front
+            hold = .pending
+            holdStart = Date()
+            capture.update(pids: store.accounts.compactMap(\.pid), visible: true, front: true)   // warm the previews
+            if window.isVisible && !window.isOnActiveSpace { window.orderOut(nil) }
+            // Take focus now, while the key press allows it, so letting go can hand it straight on.
+            NSApp.activate(ignoringOtherApps: true)
+            holdTimer?.invalidate()
+            holdTimer = Timer(timeInterval: 1.0 / 60, repeats: true) { [weak self] _ in self?.watchHold() }
+            RunLoop.main.add(holdTimer!, forMode: .common)
+        }
+    }
+
+    /// Runs 60 times a second, only while ⌥ is held after a ⌥Tab.
+    func watchHold() {
+        if !optionHeld {
+            if hold == .open { commit(switcher.selected); return }
+            let from = holdFrom
+            endHold()
+            log("hotkey ⌥Tab")
+            if !flip(from: from?.processIdentifier), let from, !from.isTerminated { bringForward(from) }
+            return
+        }
+        if hold == .pending && -holdStart.timeIntervalSinceNow > 0.16 { openSwitcher() }
+    }
+
+    func openSwitcher() {
+        guard hold == .pending else { return }
+        hold = .open
+        let all = store.accounts
+        switcher.accounts = all
+        switcher.cols = store.layout == "row" || all.count <= 2 ? all.count : 2
+        let target = flipTarget(front: holdFrom?.processIdentifier)
+        switcher.selected = all.firstIndex { $0.pid != nil && $0.pid == target } ?? 0
+        let screen = (NSScreen.main ?? NSScreen.screens[0]).visibleFrame
+        let size = switcher.fit(on: screen)
+        panel.setFrame(NSRect(x: (screen.midX - size.width / 2).rounded(), y: (screen.midY - size.height / 2).rounded(),
+                              width: size.width, height: size.height), display: false)
+        switcher.mouseAtOpen = NSEvent.mouseLocation
+        panel.alphaValue = 0
+        panel.makeKeyAndOrderFront(nil)
+        NSAnimationContext.runAnimationGroup { $0.duration = 0.12; panel.animator().alphaValue = 1 }
+        log("switcher open (\(all.count) accounts)")
+    }
+
+    func step(_ by: Int) {
+        let n = switcher.accounts.count
+        guard n > 0 else { return }
+        switcher.selected = ((switcher.selected + by) % n + n) % n
+    }
+
+    func endHold() {
+        hold = .idle
+        holdTimer?.invalidate()
+        holdTimer = nil
+        panel.orderOut(nil)
+        tick(refresh: false)
+    }
+
+    /// Go to the account picked in the switcher.
+    func commit(_ i: Int) {
+        guard hold != .idle, i < switcher.accounts.count else { return }
+        let a = switcher.accounts[i]
+        endHold()
+        window.orderOut(nil)
+        log("switcher pick \(a.name)")
+        if let pid = a.pid, let app = NSRunningApplication(processIdentifier: pid) { bringForward(app) } else { store.open(a) }
+    }
+
+    /// Close the switcher and go back to where you were.
+    func cancelHold() {
+        guard hold != .idle else { return }
+        endHold()
+        if let holdFrom, !holdFrom.isTerminated { bringForward(holdFrom) }
     }
 
     /// Bring a Claude to the front with a window showing. macOS refuses a switch asked for from
@@ -890,7 +1264,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func tick(refresh: Bool) {
-        let visible = windowVisible
+        let visible = windowVisible || hold != .idle
         if refresh && visible { store.refresh() }   // nothing to keep fresh while hidden
         capture.update(pids: store.accounts.compactMap(\.pid), visible: visible, front: NSApp.isActive)
     }
