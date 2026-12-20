@@ -83,12 +83,22 @@ fi
 
 [[ -n "${AKIMBO_SANDBOX:-}" ]] || open "${AKIMBO_LAUNCHER_DIR:-$HOME/Applications/Akimbo}/Akimbo.app"
 
+step "Adding the usage plugin to Claude"
+if command -v claude >/dev/null 2>&1; then
+  claude plugin marketplace add "$HERE" >/dev/null 2>&1 || claude plugin marketplace update akimbo >/dev/null 2>&1 || true
+  claude plugin install akimbo@akimbo >/dev/null 2>&1 && echo "Each session now reports its usage to Akimbo." \
+    || echo "Couldn't add it. Later, run: claude plugin install akimbo@akimbo"
+else
+  echo "The claude command isn't on this Mac, so usage bars stay hidden. In the app: Plugins, Add marketplace, $HERE"
+fi
+
 bold ""
 bold "Done. Akimbo is in your Dock."
 cat <<EOF
 
   Click Akimbo in the Dock     see every account; click one to work in it
   ⌥Tab                         flip between your Claude accounts
+  hold ⌥, press Tab             see every account; let go to switch
   ⌥Esc                         show or hide the Akimbo overview
 
   First time: open your new account from Akimbo and sign in as usual.
