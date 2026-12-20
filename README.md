@@ -13,7 +13,7 @@ Run more than one Claude desktop account on your Mac at the same time, say Work 
 You need macOS 14 or newer and the [Claude desktop app](https://claude.ai/download).
 
 ```bash
-git clone <this repo> ~/Akimbo
+git clone https://github.com/zachdoxsee/akimbo.git ~/Akimbo
 cd ~/Akimbo
 ./install.sh
 ```
@@ -67,3 +67,7 @@ Akimbo shows each account's remaining usage only from Claude Code's documented s
 ```
 
 This removes the apps, Dock icons, shell lines and certificate. It asks before trashing any account data, and never touches a data folder you brought in from elsewhere.
+
+## License
+
+MIT. See [LICENSE](LICENSE).
