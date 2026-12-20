@@ -1,0 +1,574 @@
+#!/bin/bash
+# akimbo: run more than one Claude desktop account side by side.
+#
+# Each profile gets its own data folder (~/Library/Application Support/Akimbo/<name>)
+# and a small launcher app (~/Applications/Akimbo/Claude <name>.app) with a badged
+# icon. The launcher runs Claude.app with --user-data-dir; Claude.app is never touched.
+
+set -euo pipefail
+
+AKIMBO_HOME="${AKIMBO_HOME:-$HOME/Library/Application Support/Akimbo}"
+META_DIR="$AKIMBO_HOME/.profiles"
+LAUNCHER_DIR="${AKIMBO_LAUNCHER_DIR:-$HOME/Applications/Akimbo}"
+SRC_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
+BUILD_DIR="$SRC_DIR/build"
+LAUNCHER_BIN="$BUILD_DIR/AkimboLauncher"
+BUNDLE_PREFIX="local.akimbo.profile"
+PALETTE=(D97757 3B82F6 10B981 8B5CF6 EC4899 14B8A6 F59E0B EF4444)
+
+die()  { echo "akimbo: $*" >&2; exit 1; }
+info() { echo "$*"; }
+
+usage() {
+  cat <<'EOF'
+Usage: akimbo <command> [args]
+
+  add <name> [--color HEX] [--letter X] [--dock] [--no-open]
+                         Make a profile and its launcher, then open it.
+  list                   Show profiles, whether each is running, and paths.
+  open <name>            Open a profile (or bring it forward if running).
+  rename <old> <new>     Rename a profile (it must not be running).
+  delete <name> [--keep-data]
+                         Remove a profile's launcher and move its data to the Trash.
+  dock <name>            Add a profile's launcher to the Dock.
+  undock <name>          Remove it from the Dock.
+  rebuild [name]         Remake launchers (e.g. after a Claude icon change).
+  cli <name> [--alias NAME] [--copy-all | --copy LIST | --no-copy]
+                         Give a profile its own Claude Code setup (CLAUDE_CONFIG_DIR)
+                         and a shell alias (default: claude-<name>). LIST is any of
+                         claude-md,settings,plugins,skills; asks if not given.
+  app                    Build the Akimbo app (one Dock icon for all accounts).
+  cert                   Make a local signing certificate so macOS remembers
+                         Akimbo's Screen Recording permission across rebuilds.
+  signin <name>          Open a profile to sign in. Not normally needed: while any
+                         profile is open, a hidden helper owns claude:// links so
+                         each Claude signs in with its own in-app Google sheet.
+EOF
+}
+
+# --- helpers -----------------------------------------------------------------
+
+valid_name() {
+  [[ "$1" =~ ^[A-Za-z0-9][A-Za-z0-9\ _-]{0,31}$ ]] || \
+    die "profile names use letters, digits, spaces, _ and -, start with a letter or digit, and are at most 32 characters: '$1'"
+}
+# A profile's data folder: normally $AKIMBO_HOME/<name>, or a folder you already
+# had (DATA_DIR in its .conf, set with `add --data-dir`). Akimbo never moves or
+# trashes a folder it didn't make.
+data_dir() {
+  local d=""
+  [[ -f "$META_DIR/$1.conf" ]] && d="$(sed -n 's/^DATA_DIR=//p' "$META_DIR/$1.conf")"
+  if [[ -n "$d" ]]; then printf '%b\n' "${d//\\ / }"; else echo "$AKIMBO_HOME/$1"; fi
+}
+own_data() { [[ -z "$(sed -n 's/^DATA_DIR=//p' "$META_DIR/$1.conf" 2>/dev/null)" ]]; }
+meta_file() { echo "$META_DIR/$1.conf"; }
+app_path()  { echo "$LAUNCHER_DIR/Claude $1.app"; }
+slug()      { echo "$1" | tr '[:upper:]' '[:lower:]' | tr -c 'a-z0-9\n' '-'; }
+exists()    { [[ -f "$(meta_file "$1")" ]]; }
+need()      { exists "$1" || die "no profile named '$1' (see: akimbo list)"; }
+
+# Your normal Claude (no --user-data-dir) has a name and colour too, kept here.
+MAIN_CONF="$AKIMBO_HOME/.main.conf"
+main_name() { local NAME=Personal; [[ -f "$MAIN_CONF" ]] && source "$MAIN_CONF"; echo "$NAME"; }
+not_main()  { [[ "$(echo "$1" | tr '[:upper:]' '[:lower:]')" != "$(main_name | tr '[:upper:]' '[:lower:]')" ]] \
+                || die "'$1' is the name of your normal Claude"; }
+
+read_meta() {  # sets COLOR, LETTER and CLI_ALIAS
+  COLOR=""; LETTER=""; CLI_ALIAS=""
+  # shellcheck disable=SC1090
+  source "$(meta_file "$1")"
+}
+
+write_meta() {  # name color letter [cli-alias]
+  mkdir -p "$META_DIR"
+  local keep=""; [[ -f "$(meta_file "$1")" ]] && keep="$(sed -n 's/^DATA_DIR=//p' "$(meta_file "$1")")"
+  printf 'COLOR=%q\nLETTER=%q\nCLI_ALIAS=%q\n' "$2" "$3" "${4:-}" > "$(meta_file "$1")"
+  [[ -z "$keep" ]] || echo "DATA_DIR=$keep" >> "$(meta_file "$1")"
+}
+
+# --- Claude Code (CLI) profiles ----------------------------------------------
+# A CLI profile is a CLAUDE_CONFIG_DIR of its own, so Claude Code keeps a separate
+# login, history and settings. Aliases live in one file that ~/.zshrc sources.
+
+CLI_ROOT="$AKIMBO_HOME/.cli"
+ALIAS_FILE="$AKIMBO_HOME/aliases.sh"
+ZSHRC="${ZDOTDIR:-$HOME}/.zshrc"
+cli_dir() { echo "$CLI_ROOT/$1"; }
+
+write_aliases() {
+  shopt -s nullglob
+  {
+    echo "# Made by akimbo. Edit profiles with 'akimbo', not by hand."
+    for f in "$META_DIR"/*.conf; do
+      local n; n="$(basename "$f" .conf)"
+      read_meta "$n"
+      [[ -n "$CLI_ALIAS" ]] || continue
+      printf "alias %s=%q\n" "$CLI_ALIAS" "CLAUDE_CONFIG_DIR=$(printf %q "$(cli_dir "$n")") claude"
+    done
+  } > "$ALIAS_FILE"
+}
+
+hook_zshrc() {
+  local line="[ -f \"$ALIAS_FILE\" ] && source \"$ALIAS_FILE\"  # akimbo"
+  grep -qF "# akimbo" "$ZSHRC" 2>/dev/null && return
+  printf '\n%s\n' "$line" >> "$ZSHRC"
+  info "Added one line to $ZSHRC so new terminals load akimbo's aliases."
+}
+
+ask() {  # question -> 0 for yes
+  local a; read -r -p "$1 [y/N] " a </dev/tty || return 1
+  [[ "$a" =~ ^[Yy] ]]
+}
+
+# Copy one item from ~/.claude. APFS clones (cp -c) make the plugin cache cheap.
+copy_item() {  # item dest
+  local src="$HOME/.claude" dst="$2"
+  case "$1" in
+    claude-md) [[ -f "$src/CLAUDE.md" ]] && cp "$src/CLAUDE.md" "$dst/CLAUDE.md" ;;
+    settings)  [[ -f "$src/settings.json" ]] && cp "$src/settings.json" "$dst/settings.json" ;;
+    skills)
+      [[ -d "$src/skills" ]] || return 0
+      mkdir -p "$dst/skills"
+      for d in "$src/skills"/*; do
+        [[ "$(basename "$d")" == synced ]] && continue   # tied to your account
+        cp -Rc "$d" "$dst/skills/"
+      done ;;
+    plugins)
+      [[ -d "$src/plugins" ]] || return 0
+      mkdir -p "$dst/plugins"
+      for d in "$src/plugins"/*; do
+        case "$(basename "$d")" in data|synced) continue ;; esac   # per-account state
+        cp -Rc "$d" "$dst/plugins/"
+      done
+      # Plugin indexes hold absolute paths into ~/.claude; point them at the copy.
+      for j in installed_plugins.json known_marketplaces.json; do
+        [[ -f "$dst/plugins/$j" ]] || continue
+        python3 -I -c 'import sys,json,pathlib
+p=pathlib.Path(sys.argv[1]); old=sys.argv[2]; new=sys.argv[3]
+p.write_text(p.read_text().replace(json.dumps(old)[1:-1], json.dumps(new)[1:-1]))' \
+          "$dst/plugins/$j" "$src/" "$dst/"
+      done ;;
+    *) die "unknown item '$1' (use claude-md, settings, plugins, skills)" ;;
+  esac
+}
+
+# PID of the main Claude process using this profile's data folder, if any.
+running_pid() {
+  local dir; dir="$(data_dir "$1")"
+  ps -axww -o pid=,command= | awk -v want="--user-data-dir=$dir" '
+    $2 ~ /\/Contents\/MacOS\/Claude$/ && index($0, want) {
+      # match the whole argument, not a prefix of a longer folder name
+      rest = substr($0, index($0, want) + length(want), 1)
+      if (!found && (rest == "" || rest == " ")) { print $1; found = 1 }
+    }'
+}
+
+# Sign with the local "Akimbo Local Signing" certificate if it's in your keychain,
+# so macOS keeps permissions (Screen Recording) across rebuilds. Ad-hoc otherwise.
+SIGN_CERT="Akimbo Local Signing"
+# Make that certificate: a self-signed, code-signing-only identity in your login
+# keychain. It never leaves your Mac and is only used to sign Akimbo's own apps.
+cmd_cert() {
+  if security find-certificate -c "$SIGN_CERT" >/dev/null 2>&1; then info "Signing certificate already set up."; return; fi
+  local d; d="$(mktemp -d /tmp/akimbo-cert.XXXXXX)"
+  cat > "$d/cfg" <<'EOF'
+[req]
+distinguished_name = dn
+x509_extensions = ext
+prompt = no
+[dn]
+CN = Akimbo Local Signing
+[ext]
+basicConstraints = critical,CA:false
+keyUsage = critical,digitalSignature
+extendedKeyUsage = critical,codeSigning
+EOF
+  local pw; pw="$(/usr/bin/openssl rand -hex 16)"
+  /usr/bin/openssl req -x509 -newkey rsa:2048 -nodes -keyout "$d/key.pem" -out "$d/cert.pem" \
+    -days 3650 -config "$d/cfg" >/dev/null 2>&1 || { rm -rf "$d"; die "couldn't make the certificate"; }
+  /usr/bin/openssl pkcs12 -export -inkey "$d/key.pem" -in "$d/cert.pem" -name "$SIGN_CERT" \
+    -out "$d/id.p12" -passout "pass:$pw" >/dev/null 2>&1
+  security import "$d/id.p12" -k "$HOME/Library/Keychains/login.keychain-db" -P "$pw" -T /usr/bin/codesign >/dev/null \
+    || { rm -rf "$d"; die "couldn't add the certificate to your keychain"; }
+  rm -rf "$d"
+  info "Added '$SIGN_CERT' to your login keychain."
+}
+
+sign_app() {
+  local id="-"
+  security find-certificate -c "$SIGN_CERT" >/dev/null 2>&1 && id="$SIGN_CERT"
+  codesign --force --sign "$id" "$1" >/dev/null 2>&1 || codesign --force --sign - "$1" >/dev/null 2>&1 || true
+}
+
+compile() {  # out-binary src-subdir
+  local out="$1" dir="$SRC_DIR/src/$2"
+  local stale=0 f
+  [[ -x "$out" ]] || stale=1
+  for f in "$dir"/*.swift "$SRC_DIR"/src/shared/*.swift; do [[ "$f" -nt "$out" ]] && stale=1; done
+  if [[ $stale -eq 1 ]]; then
+    info "Building $(basename "$out")…"
+    mkdir -p "$BUILD_DIR"
+    xcrun swiftc -O -o "$out" "$dir"/*.swift "$SRC_DIR"/src/shared/*.swift -framework AppKit \
+      || die "couldn't compile $(basename "$out") (are the Xcode command line tools installed?)"
+  fi
+}
+build_launcher_bin() { compile "$LAUNCHER_BIN" launcher; }
+
+# The sign-in helper: an app that can own claude:// links during one sign-in.
+SIGNIN_APP="$LAUNCHER_DIR/Akimbo Sign-in Helper.app"
+SIGNIN_BIN="$BUILD_DIR/AkimboSignIn"
+SIGNIN_ID="local.akimbo.signin"
+
+build_signin_app() {
+  compile "$SIGNIN_BIN" signin
+  local tmp="$SIGNIN_APP.tmp"
+  if [[ -d "$SIGNIN_APP" && ! "$SIGNIN_BIN" -nt "$SIGNIN_APP/Contents/MacOS/AkimboSignIn" ]]; then return; fi
+  rm -rf "$tmp"; mkdir -p "$tmp/Contents/MacOS"
+  cp "$SIGNIN_BIN" "$tmp/Contents/MacOS/AkimboSignIn"
+  local plist="$tmp/Contents/Info.plist"
+  /usr/bin/plutil -create xml1 "$plist"
+  /usr/bin/plutil -insert CFBundleIdentifier  -string "$SIGNIN_ID" "$plist"
+  /usr/bin/plutil -insert CFBundleName        -string "Akimbo Sign-in Helper" "$plist"
+  /usr/bin/plutil -insert CFBundleExecutable  -string "AkimboSignIn" "$plist"
+  /usr/bin/plutil -insert CFBundlePackageType -string "APPL" "$plist"
+  /usr/bin/plutil -insert CFBundleShortVersionString -string "1.0" "$plist"
+  /usr/bin/plutil -insert CFBundleVersion     -string "1" "$plist"
+  /usr/bin/plutil -insert LSMinimumSystemVersion -string "14.0" "$plist"
+  /usr/bin/plutil -insert LSUIElement         -bool true "$plist"
+  /usr/bin/plutil -insert NSAppleEventsUsageDescription \
+    -string "Akimbo passes sign-in links to the Claude window that asked for them." "$plist"
+  /usr/bin/plutil -insert CFBundleURLTypes -json \
+    '[{"CFBundleURLName":"Akimbo claude links","CFBundleURLSchemes":["claude"]}]' "$plist"
+  sign_app "$tmp"
+  rm -rf "$SIGNIN_APP"; mv "$tmp" "$SIGNIN_APP"
+  /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$SIGNIN_APP" 2>/dev/null || true
+}
+
+make_icns() {  # out.icns color letter   (color "hub" draws the Akimbo icon)
+  local tmp; tmp="$(mktemp -d)"
+  if [[ "$2" == hub ]]; then
+    "$LAUNCHER_BIN" make-hub-icon "$tmp/icon.png" || { rm -rf "$tmp"; die "couldn't draw the icon"; }
+  else
+    "$LAUNCHER_BIN" make-icon "$tmp/icon.png" "$2" "$3" || { rm -rf "$tmp"; die "couldn't draw the icon"; }
+  fi
+  local set="$tmp/icon.iconset"; mkdir "$set"
+  for s in 16 32 128 256 512; do
+    sips -z $s $s "$tmp/icon.png" --out "$set/icon_${s}x${s}.png" >/dev/null
+    sips -z $((s*2)) $((s*2)) "$tmp/icon.png" --out "$set/icon_${s}x${s}@2x.png" >/dev/null
+  done
+  iconutil -c icns "$set" -o "$1"
+  rm -rf "$tmp"
+}
+
+build_app() {  # name
+  local name="$1"; read_meta "$name"
+  build_launcher_bin
+  build_signin_app
+  local app; app="$(app_path "$name")"
+  local tmp="$app.tmp"
+  rm -rf "$tmp"; mkdir -p "$tmp/Contents/MacOS" "$tmp/Contents/Resources"
+  cp "$LAUNCHER_BIN" "$tmp/Contents/MacOS/AkimboLauncher"
+  make_icns "$tmp/Contents/Resources/AppIcon.icns" "$COLOR" "$LETTER"
+  local plist="$tmp/Contents/Info.plist"
+  /usr/bin/plutil -create xml1 "$plist"
+  /usr/bin/plutil -insert CFBundleIdentifier        -string "$BUNDLE_PREFIX.$(slug "$name")" "$plist"
+  /usr/bin/plutil -insert CFBundleName              -string "Claude $name" "$plist"
+  /usr/bin/plutil -insert CFBundleDisplayName       -string "Claude $name" "$plist"
+  /usr/bin/plutil -insert CFBundleExecutable        -string "AkimboLauncher" "$plist"
+  /usr/bin/plutil -insert CFBundleIconFile          -string "AppIcon" "$plist"
+  /usr/bin/plutil -insert CFBundlePackageType       -string "APPL" "$plist"
+  /usr/bin/plutil -insert CFBundleShortVersionString -string "1.0" "$plist"
+  /usr/bin/plutil -insert CFBundleVersion           -string "1" "$plist"
+  /usr/bin/plutil -insert LSMinimumSystemVersion    -string "13.0" "$plist"
+  /usr/bin/plutil -insert NSHighResolutionCapable   -bool true "$plist"
+  /usr/bin/plutil -insert AkimboProfileName         -string "$name" "$plist"
+  /usr/bin/plutil -insert AkimboDataDir             -string "$(data_dir "$name")" "$plist"
+  sign_app "$tmp"
+  rm -rf "$app"; mv "$tmp" "$app"
+  touch "$app"
+  /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$app" 2>/dev/null || true
+}
+
+# Dock edits go through `defaults` so cfprefsd stays in sync.
+# Restart the Dock and wait for it to settle, so a second edit right after
+# isn't overwritten by the old Dock writing its state on the way out.
+dock_reload() {
+  killall Dock
+  local i; for i in 1 2 3 4 5 6 7 8 9 10; do sleep 0.3; pgrep -x Dock >/dev/null && break; done
+  sleep 1
+}
+
+dock_add_path() {
+  [[ -n "${AKIMBO_SANDBOX:-}" ]] && return 0   # test installs: no Dock, shell or launch changes
+  local url; url="$(python3 -I -c 'import pathlib,sys; print(pathlib.Path(sys.argv[1]).as_uri() + "/")' "$1")"
+  defaults write com.apple.dock persistent-apps -array-add \
+    "<dict><key>tile-data</key><dict><key>file-data</key><dict><key>_CFURLString</key><string>$url</string><key>_CFURLStringType</key><integer>15</integer></dict></dict></dict>"
+  dock_reload
+}
+
+dock_has_path() {
+  defaults export com.apple.dock - | python3 -I -c '
+import plistlib, sys, urllib.parse
+want = sys.argv[1].rstrip("/")
+d = plistlib.loads(sys.stdin.buffer.read())
+for t in d.get("persistent-apps", []):
+    u = t.get("tile-data", {}).get("file-data", {}).get("_CFURLString", "")
+    if urllib.parse.unquote(u).replace("file://", "").rstrip("/") == want: sys.exit(0)
+sys.exit(1)' "$1"
+}
+
+dock_add() {
+  dock_has_path "$(app_path "$1")" && { info "Already in the Dock."; return; }
+  dock_add_path "$(app_path "$1")"
+  info "Added Claude $1 to the Dock."
+}
+
+dock_has() { dock_has_path "$(app_path "$1")"; }
+
+dock_remove() {
+  dock_has "$1" || return 0
+  local try; for try in 1 2 3; do
+  local app; app="$(app_path "$1")"
+  defaults export com.apple.dock - | python3 -I -c '
+import plistlib, sys, urllib.parse
+want = sys.argv[1].rstrip("/")
+d = plistlib.loads(sys.stdin.buffer.read())
+def keep(t):
+    u = t.get("tile-data", {}).get("file-data", {}).get("_CFURLString", "")
+    return urllib.parse.unquote(u).replace("file://", "").rstrip("/") != want
+d["persistent-apps"] = [t for t in d.get("persistent-apps", []) if keep(t)]
+sys.stdout.buffer.write(plistlib.dumps(d))' "$app" | defaults import com.apple.dock -
+  dock_reload
+  dock_has "$1" || break; done
+  info "Removed Claude $1 from the Dock."
+}
+
+# --- commands ----------------------------------------------------------------
+
+cmd_add() {
+  local name="" color="" letter="" dock=0 open=1 adopt=""
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --data-dir) adopt="$2"; shift 2 ;;
+      --color)  color="${2#\#}"; shift 2 ;;
+      --letter) letter="$2"; shift 2 ;;
+      --dock)   dock=1; shift ;;
+      --no-open) open=0; shift ;;
+      -*) die "unknown option $1" ;;
+      *) [[ -z "$name" ]] || die "one name at a time"; name="$1"; shift ;;
+    esac
+  done
+  [[ -n "$name" ]] || die "usage: akimbo add <name>"
+  valid_name "$name"
+  exists "$name" && die "profile '$name' already exists"
+  not_main "$name"
+  [[ -z "$color" || "$color" =~ ^[0-9A-Fa-f]{6}$ ]] || die "--color takes a hex colour like D97757"
+  if [[ -z "$color" ]]; then
+    local existing=("$META_DIR"/*.conf) n=0
+    [[ -e "${existing[0]}" ]] && n=${#existing[@]}
+    color="${PALETTE[$(( n % ${#PALETTE[@]} ))]}"
+  fi
+  [[ -n "$letter" ]] || letter="${name:0:1}"
+  if [[ -n "$adopt" ]]; then
+    [[ -d "$adopt" ]] || die "no folder at $adopt"
+    adopt="$(cd "$adopt" && pwd -P)"
+  fi
+  write_meta "$name" "$color" "$letter"
+  [[ -z "$adopt" ]] || printf 'DATA_DIR=%q\n' "$adopt" >> "$(meta_file "$name")"
+  mkdir -p "$(data_dir "$name")"
+  build_app "$name"
+  info "Made profile '$name'"
+  info "  data:     $(data_dir "$name")"
+  info "  launcher: $(app_path "$name")"
+  [[ $dock -eq 1 ]] && dock_add "$name"
+  [[ $open -eq 1 ]] && open "$(app_path "$name")"
+  return 0
+}
+
+cmd_list() {
+  shopt -s nullglob
+  local any=0
+  for f in "$META_DIR"/*.conf; do
+    any=1
+    local name; name="$(basename "$f" .conf)"
+    local pid; pid="$(running_pid "$name")"
+    read_meta "$name"
+    printf '%-20s #%s  %s\n' "$name" "$COLOR" "${pid:+running (pid $pid)}"
+  done
+  [[ $any -eq 1 ]] || info "No profiles yet. Make one with: akimbo add <name>"
+}
+
+cmd_open() {
+  [[ $# -eq 1 ]] || die "usage: akimbo open <name>"
+  need "$1"
+  [[ -d "$(app_path "$1")" ]] || build_app "$1"
+  open "$(app_path "$1")"
+}
+
+cmd_rename() {
+  [[ $# -eq 2 ]] || die "usage: akimbo rename <old> <new>"
+  local old="$1" new="$2"
+  need "$old"; valid_name "$new"
+  exists "$new" && die "profile '$new' already exists"
+  not_main "$new"
+  own_data "$old" && [[ -e "$AKIMBO_HOME/$new" ]] && die "$AKIMBO_HOME/$new already exists"
+  [[ -z "$(running_pid "$old")" ]] || die "quit Claude $old first"
+  local was_docked=0; dock_has "$old" && was_docked=1
+  [[ $was_docked -eq 1 ]] && dock_remove "$old"
+  if own_data "$old"; then mv "$(data_dir "$old")" "$AKIMBO_HOME/$new"; fi
+  mv "$(meta_file "$old")" "$(meta_file "$new")"
+  if [[ -d "$(cli_dir "$old")" ]]; then
+    mv "$(cli_dir "$old")" "$(cli_dir "$new")"
+    read_meta "$new"
+    [[ "$CLI_ALIAS" == "claude-$(slug "$old")" ]] && write_meta "$new" "$COLOR" "$LETTER" "claude-$(slug "$new")"
+    write_aliases
+  fi
+  rm -rf "$(app_path "$old")"
+  build_app "$new"
+  [[ $was_docked -eq 1 ]] && dock_add "$new"
+  info "Renamed '$old' to '$new'."
+}
+
+cmd_delete() {
+  local name="" keep=0
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --keep-data) keep=1; shift ;;
+      -*) die "unknown option $1" ;;
+      *) name="$1"; shift ;;
+    esac
+  done
+  [[ -n "$name" ]] || die "usage: akimbo delete <name> [--keep-data]"
+  need "$name"
+  [[ -z "$(running_pid "$name")" ]] || die "quit Claude $name first"
+  local dir; dir="$(data_dir "$name")"
+  own_data "$name" || keep=1   # never trash a folder Akimbo didn't make
+  dock_remove "$name"
+  rm -rf "$(app_path "$name")"
+  rm -f "$(meta_file "$name")"
+  if [[ -f "$ALIAS_FILE" ]]; then write_aliases; fi
+  if [[ $keep -eq 0 && -d "$(cli_dir "$name")" ]]; then trash "$(cli_dir "$name")"; fi
+  if [[ $keep -eq 0 && -d "$dir" ]]; then
+    trash "$dir"
+    info "Deleted '$name'. Its data folder is in the Trash."
+  else
+    info "Deleted '$name'. Data kept at $dir"
+  fi
+}
+
+# The Akimbo app: one Dock icon that lists every account.
+HUB_APP="$LAUNCHER_DIR/Akimbo.app"
+HUB_BIN="$BUILD_DIR/Akimbo"
+
+cmd_app() {
+  build_launcher_bin
+  compile "$HUB_BIN" hub
+  local tmp="$HUB_APP.tmp"
+  rm -rf "$tmp"; mkdir -p "$tmp/Contents/MacOS" "$tmp/Contents/Resources"
+  cp "$HUB_BIN" "$tmp/Contents/MacOS/Akimbo"
+  make_icns "$tmp/Contents/Resources/AppIcon.icns" hub ""
+  local plist="$tmp/Contents/Info.plist"
+  /usr/bin/plutil -create xml1 "$plist"
+  /usr/bin/plutil -insert CFBundleIdentifier  -string "local.akimbo.app" "$plist"
+  /usr/bin/plutil -insert CFBundleName        -string "Akimbo" "$plist"
+  /usr/bin/plutil -insert CFBundleExecutable  -string "Akimbo" "$plist"
+  /usr/bin/plutil -insert CFBundleIconFile    -string "AppIcon" "$plist"
+  /usr/bin/plutil -insert CFBundlePackageType -string "APPL" "$plist"
+  /usr/bin/plutil -insert CFBundleShortVersionString -string "1.0" "$plist"
+  /usr/bin/plutil -insert CFBundleVersion     -string "1" "$plist"
+  /usr/bin/plutil -insert LSMinimumSystemVersion -string "14.0" "$plist"
+  /usr/bin/plutil -insert NSHighResolutionCapable -bool true "$plist"
+  /usr/bin/plutil -insert AkimboScript        -string "$SRC_DIR/akimbo" "$plist"
+  /usr/bin/plutil -insert LSUIElement         -bool true "$plist"   # never in Cmd-Tab
+  /usr/bin/plutil -insert NSAppleEventsUsageDescription \
+    -string "Akimbo brings back a Claude window that's minimized when you switch to it." "$plist"
+  sign_app "$tmp"
+  rm -rf "$HUB_APP"; mv "$tmp" "$HUB_APP"
+  /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$HUB_APP" 2>/dev/null || true
+  info "Built $HUB_APP"
+  if ! dock_has_path "$HUB_APP"; then dock_add_path "$HUB_APP"; info "Added Akimbo to the Dock."; fi
+}
+
+cmd_signin() {
+  [[ $# -eq 1 ]] || die "usage: akimbo signin <name>"
+  need "$1"
+  build_signin_app
+  cmd_open "$1"
+  info "Sign in inside the Claude $1 window as usual. Google opens in a small sheet"
+  info "there, not your browser, and the result comes back to that window."
+}
+
+# Usage readout: a status line script that saves Claude Code's documented
+# rate_limits data for the Akimbo app. Left alone if you already have a status line.
+add_statusline() {  # cli-dir
+  python3 -I -c 'import json,sys,pathlib
+p=pathlib.Path(sys.argv[1])/"settings.json"
+d=json.loads(p.read_text()) if p.exists() else {}
+if "statusLine" in d: sys.exit(0)
+d["statusLine"]={"type":"command","command":sys.argv[2]}
+p.write_text(json.dumps(d,indent=2)+"\n")' "$1" "'$SRC_DIR/src/statusline.py'"
+}
+
+cmd_cli() {
+  local name="" alias="" copy="" asked=0
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --alias) alias="$2"; shift 2 ;;
+      --copy) copy="$2"; asked=1; shift 2 ;;
+      --copy-all) copy="claude-md,settings,plugins,skills"; asked=1; shift ;;
+      --no-copy) copy=""; asked=1; shift ;;
+      -*) die "unknown option $1" ;;
+      *) name="$1"; shift ;;
+    esac
+  done
+  [[ -n "$name" ]] || die "usage: akimbo cli <name> [--alias NAME] [--copy-all | --copy LIST | --no-copy]"
+  need "$name"; read_meta "$name"
+  [[ -n "$alias" ]] || alias="${CLI_ALIAS:-claude-$(slug "$name")}"
+  [[ "$alias" =~ ^[A-Za-z_][A-Za-z0-9_-]*$ ]] || die "alias names use letters, digits, _ and -"
+  [[ "$alias" == claude ]] && die "pick an alias other than 'claude'"
+  local dir; dir="$(cli_dir "$name")"
+  local fresh=0; [[ -d "$dir" ]] || fresh=1
+  mkdir -p "$dir"
+  if [[ $asked -eq 0 && -t 0 ]]; then
+    local picks=()
+    ask "Copy your CLAUDE.md from ~/.claude?" && picks+=(claude-md)
+    ask "Copy your settings.json?"           && picks+=(settings)
+    ask "Copy your plugins?"                 && picks+=(plugins)
+    ask "Copy your skills?"                  && picks+=(skills)
+    copy="$(IFS=,; echo "${picks[*]:-}")"
+  fi
+  if [[ -n "$copy" ]]; then
+    [[ $fresh -eq 1 ]] || ask "$dir already exists. Overwrite those items in it?" || copy=""
+    local item; IFS=, read -ra items <<< "$copy"
+    for item in "${items[@]}"; do copy_item "$item" "$dir"; info "Copied $item."; done
+  fi
+  add_statusline "$dir"
+  write_meta "$name" "$COLOR" "$LETTER" "$alias"
+  write_aliases
+  hook_zshrc
+  info "Claude Code profile '$name' is ready: open a new terminal and run '$alias'."
+  info "It has its own login; run /login the first time."
+}
+
+cmd_rebuild() {
+  shopt -s nullglob
+  if [[ $# -eq 1 ]]; then need "$1"; build_app "$1"; info "Rebuilt $1."; return; fi
+  for f in "$META_DIR"/*.conf; do build_app "$(basename "$f" .conf)"; info "Rebuilt $(basename "$f" .conf)."; done
+}
+
+case "${1:-}" in
+  add)     shift; cmd_add "$@" ;;
+  list|ls) shift; cmd_list ;;
+  open)    shift; cmd_open "$@" ;;
+  rename)  shift; cmd_rename "$@" ;;
+  delete|rm) shift; cmd_delete "$@" ;;
+  dock)    shift; [[ $# -eq 1 ]] || die "usage: akimbo dock <name>"; need "$1"; dock_add "$1" ;;
+  undock)  shift; [[ $# -eq 1 ]] || die "usage: akimbo undock <name>"; need "$1"; dock_remove "$1" ;;
+  rebuild) shift; cmd_rebuild "$@" ;;
+  signin|login) shift; cmd_signin "$@" ;;
+  cli)     shift; cmd_cli "$@" ;;
+  app)     shift; cmd_app ;;
+  cert)    shift; cmd_cert ;;
+  -h|--help|help|"") usage ;;
+  *) usage; exit 1 ;;
+esac
